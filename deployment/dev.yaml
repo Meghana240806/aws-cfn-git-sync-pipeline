@@ -1,8 +1,4 @@
 template-file-path: templates/fully-automated-cfn-pipeline.yaml
-
 parameters:
   AutoRunVersion: v1
-
-tags:
-  project: cfn-git-sync-pipeline
-  environment: dev
+tags: {}
