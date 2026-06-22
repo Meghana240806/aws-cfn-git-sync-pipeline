@@ -1,0 +1,386 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Fully automated CloudFormation S3 EventBridge Step Functions Lambda pipeline with Git Sync support
+
+Parameters:
+  AutoRunVersion:
+    Type: String
+    Default: v1
+    Description: Change this value in deployment/dev.yaml to trigger AutoStart Lambda again during Git sync updates
+
+Resources:
+
+  InputBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+
+  OutputBucket:
+    Type: AWS::S3::Bucket
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaPipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub '${InputBucket.Arn}/*'
+
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub '${OutputBucket.Arn}/*'
+
+  ValidateFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-validate-file'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              print("Received event:", event)
+
+              detail = event.get("detail", {})
+              bucket = detail.get("bucket", {}).get("name")
+              key = detail.get("object", {}).get("key")
+
+              if not bucket or not key:
+                  return {
+                      "status": "REJECTED",
+                      "reason": "Bucket name or file key missing",
+                      "bucket": bucket,
+                      "key": key
+                  }
+
+              if key.lower().endswith((".txt", ".csv")):
+                  return {
+                      "status": "APPROVED",
+                      "bucket": bucket,
+                      "key": key
+                  }
+
+              return {
+                  "status": "REJECTED",
+                  "bucket": bucket,
+                  "key": key,
+                  "reason": "Only .txt and .csv files are allowed"
+              }
+
+  ProcessFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-process-file'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 60
+      Environment:
+        Variables:
+          OUTPUT_BUCKET: !Ref OutputBucket
+      Code:
+        ZipFile: |
+          import os
+          import boto3
+
+          s3 = boto3.client("s3")
+          OUTPUT_BUCKET = os.environ["OUTPUT_BUCKET"]
+
+          def lambda_handler(event, context):
+              print("Processing event:", event)
+
+              input_bucket = event["bucket"]
+              input_key = event["key"]
+
+              obj = s3.get_object(Bucket=input_bucket, Key=input_key)
+              data = obj["Body"].read().decode("utf-8", errors="replace")
+
+              processed_data = data.upper()
+              output_key = "processed/" + input_key.split("/")[-1]
+
+              s3.put_object(
+                  Bucket=OUTPUT_BUCKET,
+                  Key=output_key,
+                  Body=processed_data.encode("utf-8"),
+                  ContentType="text/plain"
+              )
+
+              return {
+                  "status": "PROCESSED",
+                  "input_bucket": input_bucket,
+                  "input_key": input_key,
+                  "output_bucket": OUTPUT_BUCKET,
+                  "output_key": output_key
+              }
+
+  RejectFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-reject-file'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              print("Rejected file:", event)
+
+              return {
+                  "status": "REJECTED_FILE_LOGGED",
+                  "bucket": event.get("bucket"),
+                  "key": event.get("key"),
+                  "reason": event.get("reason", "File rejected")
+              }
+
+  StepFunctionsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsInvokeLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt ValidateFunction.Arn
+                  - !GetAtt ProcessFunction.Arn
+                  - !GetAtt RejectFunction.Arn
+
+  FilePipelineStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub '${AWS::StackName}-state-machine'
+      RoleArn: !GetAtt StepFunctionsExecutionRole.Arn
+      DefinitionString:
+        !Sub
+          - |-
+            {
+              "Comment": "Fully automated file processing pipeline",
+              "StartAt": "ValidateFile",
+              "States": {
+                "ValidateFile": {
+                  "Type": "Task",
+                  "Resource": "${ValidateFunctionArn}",
+                  "Next": "CheckValidationResult"
+                },
+                "CheckValidationResult": {
+                  "Type": "Choice",
+                  "Choices": [
+                    {
+                      "Variable": "$.status",
+                      "StringEquals": "APPROVED",
+                      "Next": "ProcessFile"
+                    }
+                  ],
+                  "Default": "RejectFile"
+                },
+                "ProcessFile": {
+                  "Type": "Task",
+                  "Resource": "${ProcessFunctionArn}",
+                  "End": true
+                },
+                "RejectFile": {
+                  "Type": "Task",
+                  "Resource": "${RejectFunctionArn}",
+                  "End": true
+                }
+              }
+            }
+          - ValidateFunctionArn: !GetAtt ValidateFunction.Arn
+            ProcessFunctionArn: !GetAtt ProcessFunction.Arn
+            RejectFunctionArn: !GetAtt RejectFunction.Arn
+
+  EventBridgeInvokeStepFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EventBridgeStartStepFunctionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                Resource: !GetAtt FilePipelineStateMachine.Arn
+
+  S3UploadEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${AWS::StackName}-s3-upload-rule'
+      Description: Start Step Functions when a file is uploaded to the input bucket
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref InputBucket
+      Targets:
+        - Arn: !GetAtt FilePipelineStateMachine.Arn
+          Id: StartStepFunctionTarget
+          RoleArn: !GetAtt EventBridgeInvokeStepFunctionRole.Arn
+
+  AutoStartLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AutoStartLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:*'
+
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub '${InputBucket.Arn}/*'
+
+  AutoStartFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-autostart'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt AutoStartLambdaRole.Arn
+      Timeout: 60
+      Environment:
+        Variables:
+          INPUT_BUCKET: !Ref InputBucket
+          AUTO_RUN_VERSION: !Ref AutoRunVersion
+      Code:
+        ZipFile: |
+          import os
+          import boto3
+          import cfnresponse
+
+          s3 = boto3.client("s3")
+          INPUT_BUCKET = os.environ["INPUT_BUCKET"]
+          AUTO_RUN_VERSION = os.environ["AUTO_RUN_VERSION"]
+
+          def lambda_handler(event, context):
+              try:
+                  print("Custom resource event:", event)
+
+                  if event.get("RequestType") == "Delete":
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {
+                          "Message": "Delete request completed"
+                      })
+                      return
+
+                  file_key = f"auto-input/hello-cloudformation-{AUTO_RUN_VERSION}.txt"
+
+                  file_content = (
+                      f"hello meghana\n"
+                      f"this file was created automatically by cloudformation\n"
+                      f"this pipeline is running from deployment to execution\n"
+                      f"auto run version: {AUTO_RUN_VERSION}\n"
+                  )
+
+                  s3.put_object(
+                      Bucket=INPUT_BUCKET,
+                      Key=file_key,
+                      Body=file_content.encode("utf-8"),
+                      ContentType="text/plain"
+                  )
+
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {
+                      "Message": "Test file uploaded automatically",
+                      "InputBucket": INPUT_BUCKET,
+                      "FileKey": file_key,
+                      "AutoRunVersion": AUTO_RUN_VERSION
+                  })
+
+              except Exception as e:
+                  print("Error:", str(e))
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {
+                      "Error": str(e)
+                  })
+
+  AutoStartPipeline:
+    Type: Custom::AutoStartPipeline
+    DependsOn:
+      - S3UploadEventRule
+      - FilePipelineStateMachine
+      - ValidateFunction
+      - ProcessFunction
+      - RejectFunction
+    Properties:
+      ServiceToken: !GetAtt AutoStartFunction.Arn
+      RunVersion: !Ref AutoRunVersion
+
+Outputs:
+
+  InputBucketName:
+    Description: Input bucket where the automatic test file is uploaded
+    Value: !Ref InputBucket
+
+  OutputBucketName:
+    Description: Output bucket where processed files are stored
+    Value: !Ref OutputBucket
+
+  StateMachineArn:
+    Description: Step Functions workflow ARN
+    Value: !GetAtt FilePipelineStateMachine.Arn
+
+  AutoStartFunctionName:
+    Description: Lambda function that uploads the test file automatically
+    Value: !Ref AutoStartFunction
+
+  AutoRunVersionOutput:
+    Description: Current auto run version used by the stack
+    Value: !Ref AutoRunVersion
